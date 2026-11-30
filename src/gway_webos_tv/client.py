@@ -51,11 +51,13 @@ def inspect_peer(host: str, port: int, fingerprint: str | None, timeout: float) 
             with context.wrap_socket(raw, server_hostname=host) as stream:
                 certificate = stream.getpeercert(binary_form=True)
                 peer_ip = stream.getpeername()[0]
+    except ssl.SSLError:
+        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_tls_failed") from None
     except OSError:
-        raise TVError("Cannot establish a TLS connection to the TV.") from None
+        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_unreachable") from None
     digest = hashlib.sha256(certificate).hexdigest()
     if fingerprint and digest != fingerprint:
-        raise TVError("TV certificate changed; no pairing key was sent.")
+        raise TVError("TV certificate changed; no pairing key was sent.", code="tv_identity_mismatch")
     pinned = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     pinned.check_hostname = False  # TV certificates do not contain the LAN IP.
     pinned.verify_mode = ssl.CERT_REQUIRED
@@ -87,7 +89,7 @@ class TV:
 
     async def connect(self, *, pair: bool = False) -> dict:
         if not pair and not self.device.client_key:
-            raise TVError("Normal commands require saved pairing; run pair first.")
+            raise TVError("Normal commands require saved pairing; run pair first.", code="tv_pairing_required")
         host = validate_host(self.device.host)
         self.peer = await asyncio.to_thread(
             inspect_peer, host, self.port, self.device.fingerprint, self.timeout
@@ -114,7 +116,8 @@ class TV:
             raise TVError("The endpoint did not identify a webOS TV model.")
         model = info["modelName"]
         if self.device.model and self.device.model != model:
-            raise TVError("TV model differs from the saved device; no control command was sent.")
+            raise TVError("TV model differs from the saved device; no control command was sent.",
+                          code="tv_identity_mismatch")
         self.device.model = model
         self.device.fingerprint = self.peer.fingerprint
         self.device.client_key = self.client.client_key
@@ -131,15 +134,16 @@ class TV:
         try:
             return await asyncio.wait_for(operation, timeout=timeout or self.timeout)
         except TimeoutError:
-            raise TVError("TV operation timed out.") from None
+            raise TVError("TV operation timed out.", code="tv_timeout") from None
         except TVError:
             raise
         except Exception as error:
             # Never print SDK exception bodies: they can contain keys or capture URLs.
             if "401" in str(error):
-                raise TVError("TV denied permission; pair with the required permissions.") from None
+                raise TVError("TV denied permission; pair with the required permissions.",
+                              code="tv_permission_denied") from None
             if "404" in str(error):
-                raise TVError("This TV does not support the requested API method.") from None
+                raise TVError("This TV does not support the requested API method.", code="tv_unsupported") from None
             raise TVError("TV connection or command failed.") from None
 
     async def status(self) -> dict:
