@@ -70,3 +70,38 @@ def test_structured_result_uses_shared_dispatcher():
     from gway_webos_tv.dispatcher import dispatch
     op = mcp.validate("read", {"operation": "status"})
     assert asyncio.run(dispatch(tv, op)) == {"model": "test"}
+
+
+@pytest.mark.parametrize(("code", "expected", "is_error"), [
+    ("tv_unreachable", {"connected": False, "state": "unreachable"}, False),
+    ("tv_identity_mismatch", {"error": "tv_identity_mismatch"}, True),
+    ("tv_permission_denied", {"error": "tv_permission_denied"}, True),
+    ("tv_pairing_required", {"error": "tv_pairing_required"}, True),
+    ("tv_tls_failed", {"error": "tv_tls_failed"}, True),
+    ("tv_timeout", {"error": "tv_timeout"}, True),
+])
+def test_status_distinguishes_availability_and_identity(code, expected, is_error):
+    from gway_webos_tv.state import TVError
+
+    with patch.object(mcp, "execute_operation", new_callable=AsyncMock,
+                      side_effect=TVError("private details", code=code)):
+        response = mcp.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "read", "arguments": {"operation": "status"}},
+        })["result"]
+    assert bool(response.get("isError")) == is_error
+    assert json.loads(response["content"][0]["text"]) == expected
+    assert "private details" not in json.dumps(response)
+
+
+def test_unreachable_nonstatus_remains_error():
+    from gway_webos_tv.state import TVError
+
+    with patch.object(mcp, "execute_operation", new_callable=AsyncMock,
+                      side_effect=TVError("private details", code="tv_unreachable")):
+        response = mcp.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "read", "arguments": {"operation": "apps.list"}},
+        })["result"]
+    assert response["isError"] is True
+    assert json.loads(response["content"][0]["text"]) == {"error": "tv_unreachable"}
