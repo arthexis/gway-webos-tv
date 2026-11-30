@@ -44,17 +44,19 @@ class Peer:
 def inspect_peer(host: str, port: int, fingerprint: str | None, timeout: float) -> Peer:
     """Check the saved pin before sending a key, then pin the actual SDK connection too."""
     try:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        raw = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_unreachable") from None
+    try:
+        with raw:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
             with context.wrap_socket(raw, server_hostname=host) as stream:
                 certificate = stream.getpeercert(binary_form=True)
                 peer_ip = stream.getpeername()[0]
-    except ssl.SSLError:
-        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_tls_failed") from None
     except OSError:
-        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_unreachable") from None
+        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_tls_failed") from None
     digest = hashlib.sha256(certificate).hexdigest()
     if fingerprint and digest != fingerprint:
         raise TVError("TV certificate changed; no pairing key was sent.", code="tv_identity_mismatch")
