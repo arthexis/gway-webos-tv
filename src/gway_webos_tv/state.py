@@ -12,6 +12,10 @@ from pathlib import Path
 class TVError(Exception):
     """An operator-facing error safe to print."""
 
+    def __init__(self, message, *, code="provider_unavailable"):
+        super().__init__(message)
+        self.code = code
+
 
 PERMISSIONS = [
     "LAUNCH",
@@ -69,7 +73,8 @@ def load_state(path: Path, *, required: bool = True) -> Device | None:
             data = json.load(stream)
     except FileNotFoundError:
         if required:
-            raise TVError("No saved pairing. Run gway-tv --host TV_ADDRESS pair first.") from None
+            raise TVError("No saved pairing. Run gway-tv --host TV_ADDRESS pair first.",
+                          code="tv_pairing_required") from None
         return None
     except (OSError, ValueError):
         raise TVError("Cannot read pairing state; check the file and permissions.") from None
