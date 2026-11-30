@@ -7,11 +7,8 @@ Deployment registration is owned by gway-remote's existing federation machinery.
 import asyncio
 import json
 import sys
-from pathlib import Path
 
-from .client import TV
 from .dispatcher import Operation, dispatch
-from .images import save_image
 from .state import TVError, load_state
 
 MAX_MESSAGE = 65536
@@ -73,6 +70,8 @@ def validate(name, arguments):
 
 async def execute_operation(operation):
     """Use saved pairing only; never silently pair or override the TV host."""
+    from .client import TV
+    from .images import save_image
     from .state import default_state_path
     device = load_state(default_state_path(), required=True)
     tv = TV(device, timeout=3 if operation.name == "status" else 10)
