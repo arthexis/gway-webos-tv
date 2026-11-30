@@ -75,7 +75,7 @@ async def execute_operation(operation):
     """Use saved pairing only; never silently pair or override the TV host."""
     from .state import default_state_path
     device = load_state(default_state_path(), required=True)
-    tv = TV(device, timeout=10)
+    tv = TV(device, timeout=3 if operation.name == "status" else 10)
     try:
         await tv.connect(pair=False)
         youtube_factory = None
@@ -119,9 +119,26 @@ def handle(request):
             data = call_tool(params["name"], params.get("arguments", {}))
             result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]}
         except (ValueError, TVError, OSError, RuntimeError) as exc:
-            code = str(exc) if type(exc) is ValueError and str(exc) in {
-                "invalid_tool", "operation_not_allowed", "invalid_arguments"} else "provider_unavailable"
-            result = {"content": [{"type": "text", "text": json.dumps({"error": code})}], "isError": True}
+            safe_codes = {
+                "tv_unreachable", "tv_tls_failed", "tv_identity_mismatch",
+                "tv_pairing_required", "tv_permission_denied", "tv_timeout", "tv_unsupported",
+            }
+            code = "provider_unavailable"
+            if isinstance(exc, TVError) and exc.code in safe_codes:
+                code = exc.code
+            elif type(exc) is ValueError and str(exc) in {
+                "invalid_tool", "operation_not_allowed", "invalid_arguments"
+            }:
+                code = str(exc)
+            # A status check can legitimately report no reachable TV. Do not
+            # misrepresent a failed identity or pairing check as powered off.
+            if (params["name"] == "read" and params.get("arguments") == {"operation": "status"}
+                    and code == "tv_unreachable"):
+                data = {"connected": False, "state": "unreachable"}
+                result = {"content": [{"type": "text", "text": json.dumps(data)}]}
+            else:
+                result = {"content": [{"type": "text", "text": json.dumps({"error": code})}],
+                          "isError": True}
     else:
         raise ValueError("method_not_found")
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
