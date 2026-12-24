@@ -1,4 +1,4 @@
-"""Offline contract tests for the two federated MCP tools."""
+"""Offline contract tests for the federated MCP tools."""
 
 import asyncio
 import json
@@ -10,14 +10,15 @@ from gway_webos_tv import mcp_stdio as mcp
 from gway_webos_tv.dispatcher import Operation
 
 
-def test_catalog_exactly_two_tools_and_scopes():
-    assert [tool["name"] for tool in mcp.TOOLS] == ["read", "execute"]
-    assert [tool["required_scope"] for tool in mcp.TOOLS] == ["gway:read", "gway:execute"]
+def test_catalog_exactly_three_tools_and_scopes():
+    assert [tool["name"] for tool in mcp.TOOLS] == ["read", "execute", "capture"]
+    assert [tool["required_scope"] for tool in mcp.TOOLS] == ["gway:read", "gway:execute", "gway:execute"]
     response = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = response["result"]["tools"]
-    assert [tool["name"] for tool in tools] == ["read", "execute"]
+    assert [tool["name"] for tool in tools] == ["read", "execute", "capture"]
     assert tools[0]["annotations"]["readOnlyHint"] is True
     assert tools[1]["annotations"]["readOnlyHint"] is False
+    assert tools[2]["annotations"]["readOnlyHint"] is False
 
 
 @pytest.mark.parametrize(("tool", "args"), [
@@ -105,3 +106,48 @@ def test_unreachable_nonstatus_remains_error():
         })["result"]
     assert response["isError"] is True
     assert json.loads(response["content"][0]["text"]) == {"error": "tv_unreachable"}
+
+
+@pytest.mark.parametrize("args", [{"output": "x"}, {"host": "x"}, None, []])
+def test_capture_no_parameters(args):
+    with pytest.raises(ValueError):
+        mcp.validate("capture", args)
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "large", "broken"])
+def test_capture_stdio(fmt, monkeypatch, capsys):
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    if fmt == "large":
+        Image.effect_noise((960, 540), 90).save(buf, "JPEG", quality=95)
+        assert buf.tell() > 140_000
+    elif fmt == "broken":
+        buf.write(b"private invalid data")
+    else:
+        Image.new("RGB", (960, 540)).save(buf, fmt)
+    tv = AsyncMock()
+    tv.capture.return_value = (buf.getvalue(), ".jpg")
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "capture", "arguments": {}}}
+    monkeypatch.setattr(mcp.sys, "stdin", MagicMock(buffer=[json.dumps(request).encode()]))
+    with patch.object(mcp, "load_state"), patch("gway_webos_tv.client.TV", return_value=tv):
+        mcp.main()
+    tv.connect.assert_awaited_once_with(pair=False)
+    tv.capture.assert_awaited_once_with()
+    tv.close.assert_awaited_once()
+    raw = capsys.readouterr().out
+    result = json.loads(raw)["result"]
+    if fmt == "broken":
+        assert result["isError"] and "private" not in raw
+        return
+    item, = result["content"]
+    assert item["type"] == "image" and item["mimeType"] == "image/jpeg"
+    data = base64.b64decode(item["data"], validate=True)
+    assert len(data) <= 140_000
+    assert Image.open(BytesIO(data)).format == "JPEG"
+    if fmt == "JPEG":
+        assert data == buf.getvalue()

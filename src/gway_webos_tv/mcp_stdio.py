@@ -1,10 +1,11 @@
 """Federated MCP stdio provider; Watchtower owns authenticated transport and scopes.
 
-The node publishes exactly two tools. No arbitrary command, pairing or shell API.
+The node publishes only scoped tools. No arbitrary command, pairing or shell API.
 Deployment registration is owned by gway-remote's existing federation machinery.
 """
 
 import asyncio
+import base64
 import json
 import sys
 
@@ -29,10 +30,17 @@ TOOLS = (
          },
          "required": ["operation"], "additionalProperties": False},
      "annotations": {"readOnlyHint": False}, "required_scope": "gway:execute"},
+    {"name": "capture", "description": "Capture the paired TV screen as one JPEG. May contain private data.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+     "annotations": {"readOnlyHint": False}, "required_scope": "gway:execute"},
 )
 
 
 def validate(name, arguments):
+    if name == "capture":
+        if type(arguments) is not dict or arguments:
+            raise ValueError("invalid_arguments")
+        return Operation("screen.capture")
     if name not in ("read", "execute") or type(arguments) is not dict:
         raise ValueError("invalid_tool")
     operation = arguments.get("operation")
@@ -68,7 +76,7 @@ def validate(name, arguments):
     return Operation(operation, params)
 
 
-async def execute_operation(operation):
+async def execute_operation(operation, *, inline=False):
     """Use saved pairing only; never silently pair or override the TV host."""
     from .client import TV
     from .images import save_image
@@ -77,6 +85,10 @@ async def execute_operation(operation):
     tv = TV(device, timeout=3 if operation.name == "status" else 10)
     try:
         await tv.connect(pair=False)
+        if inline:
+            from .preview import jpeg_preview
+            data, _ = await tv.capture()
+            return jpeg_preview(data)
         youtube_factory = None
         if operation.name.startswith("youtube."):
             from .youtube import YouTube, validate_query
@@ -91,6 +103,8 @@ async def execute_operation(operation):
 
 def call_tool(name, arguments):
     operation = validate(name, arguments)
+    if name == "capture":
+        return asyncio.run(execute_operation(operation, inline=True))
     return asyncio.run(execute_operation(operation))
 
 
@@ -116,7 +130,11 @@ def handle(request):
             raise ValueError("invalid_arguments")
         try:
             data = call_tool(params["name"], params.get("arguments", {}))
-            result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]}
+            if params["name"] == "capture":
+                result = {"content": [{"type": "image", "mimeType": "image/jpeg",
+                                       "data": base64.b64encode(data).decode("ascii")}]}
+            else:
+                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]}
         except (ValueError, TVError, OSError, RuntimeError) as exc:
             safe_codes = {
                 "tv_unreachable", "tv_tls_failed", "tv_identity_mismatch",
@@ -153,7 +171,9 @@ def main():
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
         if reply is not None:
             encoded = json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
-            if len(encoded.encode("utf-8")) > MAX_MESSAGE:
+            content = reply.get("result", {}).get("content", [])
+            image = content and content[0].get("type") == "image"
+            if len(encoded.encode("utf-8")) > (190_000 if image else MAX_MESSAGE):
                 encoded = json.dumps({"jsonrpc": "2.0", "id": reply.get("id"),
                                       "error": {"code": -32603, "message": "Response too large"}})
             sys.stdout.write(encoded + "\n")

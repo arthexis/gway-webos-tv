@@ -123,11 +123,14 @@ validation and execution handler, including `--json` results.
 
 The node-local `webos-mcp` stdio executable implements the existing MCP
 JSON-RPC provider contract (`initialize`, `tools/list`, `tools/call`).
-It advertises exactly two local names: `read` and `execute`. The existing
-GWay federation prefixes these as `webos__read` and `webos__execute` when
-the `webos` source is registered on the node. It does **not** create another
-Watchtower gateway or transport.
+GWay federation exposes the three local tools as `webos__read`,
+`webos__execute` and `webos__capture` on the registered node.
 
+- `capture` requires execute scope and takes no local arguments. Call
+  `webos__capture` with `{"node":"gway-001"}` for one private MCP JPEG.
+  A validated JPEG up to 140,000 bytes passes through unchanged. PNGs and
+  larger frames are converted to fit the gateway limit. No file is saved.
+  Use `execute` with `screen.capture` to keep the native file instead.
 - `read`: `status`, `inputs.list`, `apps.list`.
 - `execute`: `inputs.select`, `apps.launch`, `screen.capture`,
   `youtube.open`, `youtube.search`.
