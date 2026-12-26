@@ -151,3 +151,82 @@ def test_capture_stdio(fmt, monkeypatch, capsys):
     assert Image.open(BytesIO(data)).format == "JPEG"
     if fmt == "JPEG":
         assert data == buf.getvalue()
+
+
+def test_list_lazy_in_fresh_process():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", """
+import sys
+from gway_webos_tv.mcp_stdio import handle
+for method in ("initialize", "tools/list"):
+    assert handle({"jsonrpc":"2.0", "method":method, "id":1})["result"]
+assert not {"gway_webos_tv.client", "bscpylgtv", "PIL.Image"} & sys.modules.keys()
+"""], check=True)
+
+
+@pytest.mark.parametrize("failure, code", [
+    (TimeoutError("private"), None),
+    (PermissionError("private"), "provider_unavailable"),
+    (OSError("private"), "provider_unavailable"),
+    (ImportError("private"), "provider_unavailable"),
+])
+def test_tcp_status_stdio(failure, code, monkeypatch, capsys):
+    from gway_webos_tv.state import Device
+
+    request = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+               "params": {"name": "read", "arguments": {"operation": "status"}}}
+    monkeypatch.setattr(mcp.sys, "stdin", MagicMock(buffer=[json.dumps(request).encode()]))
+    with patch.object(mcp, "load_state", return_value=Device("192.0.2.1", "fixture")), \
+            patch("socket.create_connection", side_effect=failure) as tcp:
+        mcp.main()
+    tcp.assert_called_once_with(("192.0.2.1", 3001), timeout=2)
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["id"] == 7
+    assert bool(reply["result"].get("isError")) == bool(code)
+    assert json.loads(reply["result"]["content"][0]["text"]) == (
+        {"error": code} if code else {"connected": False, "state": "unreachable"}
+    )
+
+
+def test_capture_connect_deadline(monkeypatch):
+    async def stall(*, pair):
+        assert not pair
+        await asyncio.sleep(30)
+
+    tv = AsyncMock()
+    tv.connect.side_effect = stall
+    monkeypatch.setattr(mcp, "CONNECT_BUDGET", 0.02)
+    with patch.object(mcp, "load_state"), patch("gway_webos_tv.client.TV", return_value=tv):
+        result = mcp.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "capture"}})["result"]
+    assert result["isError"]
+    assert json.loads(result["content"][0]["text"]) == {"error": "tv_timeout"}
+    tv.capture.assert_not_awaited()
+    tv.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind, code", [
+    ("401", "tv_permission_denied"), ("403", "tv_permission_denied"),
+    ("tls", "tv_tls_failed"), ("pair", "tv_pairing_required"),
+    ("unrelated 401", "provider_unavailable"),
+])
+def test_sdk_failures(kind, code):
+    import ssl
+    from bscpylgtv.exceptions import PyLGTVCmdError, PyLGTVPairException
+    from gway_webos_tv.client import TV
+    from gway_webos_tv.state import Device
+
+    error = {"tls": ssl.SSLError("private"), "pair": PyLGTVPairException("private")}.get(
+        kind, PyLGTVCmdError({"error": kind + " private"}))
+    tv = TV(Device("192.0.2.1"))
+    with patch.object(mcp, "load_state"), patch("gway_webos_tv.client.TV", return_value=tv), \
+            patch.object(tv, "connect") as connect:
+        async def reject(**kwargs):
+            await tv.call(AsyncMock(side_effect=error)())
+        connect.side_effect = reject
+        result = mcp.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                             "params": {"name": "read", "arguments": {"operation": "status"}}})["result"]
+    assert result["isError"]
+    assert json.loads(result["content"][0]["text"]) == {"error": code}

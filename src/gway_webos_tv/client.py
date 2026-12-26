@@ -1,6 +1,7 @@
 """Small bscpylgtv adapter for bounded, one-shot GWAY operations."""
 
 import asyncio
+import errno
 import hashlib
 import ipaddress
 import logging
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 
 import websockets
 from bscpylgtv import WebOsClient
+from bscpylgtv.exceptions import PyLGTVPairException
 from websockets.protocol import State
 
 from .images import download_image
@@ -45,8 +47,13 @@ def inspect_peer(host: str, port: int, fingerprint: str | None, timeout: float) 
     """Check the saved pin before sending a key, then pin the actual SDK connection too."""
     try:
         raw = socket.create_connection((host, port), timeout=timeout)
-    except OSError:
-        raise TVError("Cannot establish a TLS connection to the TV.", code="tv_unreachable") from None
+    except OSError as error:
+        # Resolver, local policy and resource failures say nothing about TV reachability.
+        if isinstance(error, TimeoutError) or error.errno in {
+            errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT,
+        }:
+            raise TVError("Cannot connect to the TV.", code="tv_unreachable") from None
+        raise TVError("Cannot open TV connection.") from None
     try:
         with raw:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -139,12 +146,22 @@ class TV:
             raise TVError("TV operation timed out.", code="tv_timeout") from None
         except TVError:
             raise
+        except ssl.SSLError:
+            raise TVError("TV TLS verification failed.", code="tv_tls_failed") from None
+        except PyLGTVPairException:
+            raise TVError("TV pairing failed.", code="tv_pairing_required") from None
         except Exception as error:
             # Never print SDK exception bodies: they can contain keys or capture URLs.
-            if "401" in str(error):
+            payload = getattr(error, "message", None)
+            message = payload.get("error") if isinstance(payload, dict) else str(error)
+            # bscpylgtv 0.5 wraps payload-less SSAP errors in a string.
+            if isinstance(message, str) and message.startswith("Invalid request response "):
+                match = re.search(r"'error': '(401|403|404)\b", message)
+                message = match[1] if match else None
+            if re.match(r"^(401|403)\b", str(message)):
                 raise TVError("TV denied permission; pair with the required permissions.",
                               code="tv_permission_denied") from None
-            if "404" in str(error):
+            if re.match(r"^404\b", str(message)):
                 raise TVError("This TV does not support the requested API method.", code="tv_unsupported") from None
             raise TVError("TV connection or command failed.") from None
 

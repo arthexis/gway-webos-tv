@@ -4,7 +4,6 @@ The node publishes only scoped tools. No arbitrary command, pairing or shell API
 Deployment registration is owned by gway-remote's existing federation machinery.
 """
 
-import asyncio
 import base64
 import json
 import sys
@@ -12,6 +11,7 @@ import sys
 from .dispatcher import Operation, dispatch
 from .state import TVError, load_state
 
+CONNECT_BUDGET = 4
 MAX_MESSAGE = 65536
 READ = frozenset({"status", "inputs.list", "apps.list"})
 EXECUTE = frozenset({"inputs.select", "apps.launch", "screen.capture", "youtube.open", "youtube.search"})
@@ -78,13 +78,20 @@ def validate(name, arguments):
 
 async def execute_operation(operation, *, inline=False):
     """Use saved pairing only; never silently pair or override the TV host."""
-    from .client import TV
-    from .images import save_image
+    import asyncio
     from .state import default_state_path
     device = load_state(default_state_path(), required=True)
-    tv = TV(device, timeout=3 if operation.name == "status" else 10)
+    from .client import TV
+    from .images import save_image
+
+    tv = TV(device, timeout=2)
     try:
-        await tv.connect(pair=False)
+        try:
+            async with asyncio.timeout(CONNECT_BUDGET):
+                await tv.connect(pair=False)
+        except TimeoutError:
+            raise TVError("TV connection timed out.", code="tv_timeout") from None
+        tv.timeout = 3 if operation.name == "status" else 10
         if inline:
             from .preview import jpeg_preview
             data, _ = await tv.capture()
@@ -103,6 +110,7 @@ async def execute_operation(operation, *, inline=False):
 
 def call_tool(name, arguments):
     operation = validate(name, arguments)
+    import asyncio
     if name == "capture":
         return asyncio.run(execute_operation(operation, inline=True))
     return asyncio.run(execute_operation(operation))
@@ -135,7 +143,8 @@ def handle(request):
                                        "data": base64.b64encode(data).decode("ascii")}]}
             else:
                 result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]}
-        except (ValueError, TVError, OSError, RuntimeError) as exc:
+        except Exception as exc:
+            # Keep the stdio session alive even for unexpected SDK/import failures.
             safe_codes = {
                 "tv_unreachable", "tv_tls_failed", "tv_identity_mismatch",
                 "tv_pairing_required", "tv_permission_denied", "tv_timeout", "tv_unsupported",
