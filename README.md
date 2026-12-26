@@ -254,6 +254,30 @@ The check compares the developer profile's address and reported model with the
 certificate-pinned TV connection. It does not independently attest the SSH host
 key. `--install` changes the TV; `--launch` also changes the foreground app and requires exactly one selected app. With no app argument, `remote-test` remains the default. `all` selects every app directory in `apps/`.
 
+### Package lifetime
+
+Build-only runs retain their IPK. During installation, use an explicit
+`--output-dir` to keep a separate copy. `--replace` applies only to published
+outputs. Installation requires a clean Git revision and a version change.
+An already installed version cannot prove that this build replaced it.
+The pinned TV app list must confirm the intended ID and version after the
+installer succeeds. The digest identifies the local input. The TV does
+not attest the installed bytes.
+
+Under `$XDG_STATE_HOME/gway-webos-tv/installs/<app-id>/` (default state root
+`~/.local/state`), one private pending IPK and its metadata survive an
+unconfirmed install. Retry the same revision and identical package or review
+the pending files manually if the TV or build has changed. A lock excludes
+concurrent installs of that app. Verified receipts include the revision,
+SHA-256, size, version and timestamp. The tool syncs the receipt before
+removing the pending copy. Keep rollback releases in a separate release store.
+
+Exclude job directories, hosted CI build output and disposable tool caches
+from backups. Keep receipts and requested outputs. Never sweep installed uv
+tools, the active virtual environment, provider manifests or pairing state.
+OCR frames travel in memory. Hard kills can leave private staging directories
+for manual inspection.
+
 For a TV already registered with the webOS CLI, retrieve its developer key and
 check the connection interactively (enable Key Server in the TV's Developer
 Mode app first):

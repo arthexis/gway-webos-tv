@@ -2,6 +2,9 @@
 """Package a webOS app and optionally install or launch it on a paired TV."""
 
 import argparse
+import fcntl
+import hashlib
+import signal
 import importlib.util
 import json
 import os
@@ -181,6 +184,123 @@ def verify_device(device, host):
     print("Verified paired TV and developer profile")
 
 
+def digest(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise ValueError("Missing or unsafe package")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def publish(source, destination, replace=False):
+    """Publish a complete file without exposing partial output or following links."""
+    directory = destination.parent
+    if directory.resolve() != directory.absolute() or destination.is_symlink():
+        raise ValueError("Unsafe output path")
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".webos-output-") as temporary:
+        copy = Path(temporary) / "output"
+        with copy.open("xb") as output:
+            if isinstance(source, dict):
+                output.write(json.dumps(source, sort_keys=True).encode())
+            else:
+                with source.open("rb") as stream:
+                    shutil.copyfileobj(stream, output)
+            os.fchmod(output.fileno(), 0o600)
+            output.flush()
+            os.fsync(output.fileno())
+        if not isinstance(source, dict) and digest(copy) != digest(source):
+            raise ValueError("Package copy mismatch")
+        if replace:
+            os.replace(copy, destination)
+        else:
+            os.link(copy, destination)
+    sync_directory(directory)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def installed_version(host, app_id):
+    result = subprocess.run(
+        ["tv", "--host", host, "--timeout", "10", "--json", "apps", "list"],
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    apps = json.loads(result.stdout)["apps"]
+    if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
+        raise ValueError("Invalid TV app list")
+    matches = [app.get("version") for app in apps if app.get("id") == app_id]
+    if not matches:
+        return None
+    if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
+        raise ValueError("Ambiguous installed version")
+    return matches[0]
+
+
+def revision():
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        raise ValueError("Installation requires a clean checkout")
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
+def install_package(args, package, app_id, version, sha):
+    """Keep one unresolved install per app. Never sweep existing outputs."""
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    directory = state / "gway-webos-tv" / "installs" / app_id
+    if not directory.is_absolute() or directory.resolve() != directory:
+        raise ValueError("Unsafe installation state path")
+    for parent in (state, directory.parent.parent, directory.parent, directory):
+        if not parent.exists():
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sync_directory(parent.parent)
+    if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+        raise ValueError("Installation state must be private")
+    with os.fdopen(os.open(directory / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                           0o600), "r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pending = directory / package.name
+        checksum = digest(package)
+        existing = list(directory.glob("*.ipk"))
+        if existing and (existing != [pending] or digest(pending) != checksum):
+            raise ValueError("Review the unresolved package before installing another build")
+        evidence = directory / "pending.json"
+        if existing:
+            if evidence.is_symlink() or not evidence.is_file():
+                raise ValueError("Refusing to reuse an untracked package")
+            previous = json.loads(evidence.read_text())
+            if not isinstance(previous, dict) or any(previous.get(key) != value for key, value in {
+                "app_id": app_id, "version": version, "sha256": checksum, "revision": sha,
+                "result": "unconfirmed",
+            }.items()):
+                raise ValueError("Pending package metadata mismatch")
+        if revision() != sha:
+            raise ValueError("Checkout changed during packaging")
+        before = installed_version(args.host, app_id)
+        if before == version:
+            raise ValueError("Version already present. Cannot verify a same-version replacement")
+        if not existing:
+            publish(package, pending)
+        identity = pending.stat()
+        record = dict(app_id=app_id, version=version, revision=sha, sha256=checksum,
+                      package_bytes=identity.st_size, result="unconfirmed")
+        publish(record, evidence, replace=True)
+        command("ares-install", "--device", args.device, pending)
+        if installed_version(args.host, app_id) != version:
+            raise ValueError("TV did not confirm the requested app version")
+        if not os.path.samestat(pending.stat(), identity) or digest(pending) != checksum:
+            raise ValueError("Pending package changed")
+        record.update(result="verified", verified_at_ns=time.time_ns())
+        publish(record, directory / f"receipt-{record['verified_at_ns']}.json")
+        pending.unlink()
+        evidence.unlink()
+        sync_directory(directory)
+        print("Verified installed app ID and version")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("apps", nargs="*", default=None, help="App directory names in apps/, or all")
@@ -190,7 +310,7 @@ def main():
         default=Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
         / "gway-webos-tv/app-build.json",
     )
-    p.add_argument("--output-dir", type=Path, default=ROOT / "dist/webos-apps")
+    p.add_argument("--output-dir", type=Path)
     p.add_argument(
         "--replace", action="store_true", help="Replace an existing output package atomically"
     )
@@ -225,6 +345,7 @@ def main():
             raise ValueError("--launch requires exactly one selected app")
         if args.install:
             verify_device(args.device, args.host)
+        sha = revision() if args.install else None
         for app in selected:
             if not APP_NAME.fullmatch(app):
                 raise ValueError("Use an app directory name from apps/")
@@ -237,28 +358,13 @@ def main():
                 stage_app(source, staged, manifest, args.config)
                 command("ares-package", "-o", root, staged)
                 package = root / f"{app_id}_{version}_all.ipk"
-                if not package.is_file():
-                    raise ValueError("Expected webOS package was not created")
-                args.output_dir.mkdir(parents=True, exist_ok=True)
-                destination = args.output_dir / package.name
-                if args.replace:
-                    fd, temporary_output = tempfile.mkstemp(
-                        prefix=".webos-package-", dir=args.output_dir
-                    )
-                    try:
-                        with package.open("rb") as source_file, os.fdopen(fd, "wb") as output:
-                            shutil.copyfileobj(source_file, output)
-                        os.replace(temporary_output, destination)
-                    finally:
-                        if os.path.exists(temporary_output):
-                            os.unlink(temporary_output)
-                else:
-                    with package.open("rb") as source_file, destination.open("xb") as output:
-                        shutil.copyfileobj(source_file, output)
-            print(f"Package: {destination}")
-            if args.install:
-                command("ares-install", "--device", args.device, destination)
-                print("Installed on TV")
+                digest(package)
+                if not args.install or args.output_dir is not None:
+                    destination = (args.output_dir or ROOT / "dist/webos-apps") / package.name
+                    publish(package, destination, args.replace)
+                    print(f"Package: {destination}")
+                if args.install:
+                    install_package(args, package, app_id, version, sha)
             if args.launch:
                 command("ares-launch", "--device", args.device, app_id)
                 deadline = time.monotonic() + 30
@@ -276,4 +382,9 @@ def main():
 
 
 if __name__ == "__main__":
+    def cancel(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGHUP, cancel)
     sys.exit(main())
