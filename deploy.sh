@@ -86,7 +86,10 @@ ansible-playbook "$ROOT/ansible/deploy.yml" -i 'gway_tv,' -c local \
     echo "Checkout changed during Ansible; refusing deployment receipt" >&2; exit 2;
 }
 # A marker is only written after Ansible's post-install checks succeed.
-temp="$state_dir/.deployed.sha.$$"
+temp=$(mktemp "$state_dir/.deployed.sha.XXXXXXXX")
+trap 'rm -f -- "$temp"' EXIT
+trap 'exit 1' HUP INT TERM
 (umask 077; printf '%s\n' "$release_key" > "$temp")
 mv -f "$temp" "$marker"
+trap - EXIT HUP INT TERM
 echo "GWAY TV deployed main SHA $local_sha in $(($(date +%s) - started))s"
