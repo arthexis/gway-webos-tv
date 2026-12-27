@@ -27,3 +27,25 @@ Allow entries are exact operation names. Native `capture` and file-saving
 trusted user identity. Enable only where every caller with the corresponding
 gateway scope is authorized for those targets. Distinct caller permissions
 require upstream enforcement. Never trust identity supplied in tool arguments.
+
+## Federation host contract
+
+The host authenticates the OAuth token (issuer, audience, expiry and subject)
+before forwarding any call. Resolve the provider and concrete target against
+the same trusted policy revision used by the worker. Reject stale policies,
+unresolved defaults and duplicate JSON keys. Pass the resolved ID explicitly
+in registry mode, including for omitted defaults. Bind the legacy mode to a
+single host-configured identity. Never retry against a different target.
+
+Require both a scope and an explicit grant for the authenticated principal,
+provider, pinned TV identity, tool and operation. Require gway:read for read
+and gway:execute for execute and capture. Treat native capture and saved
+screen.capture as distinct actions. Deny missing grants before starting
+stdio. Never forward tokens, caller identity claims or pairing material in
+arguments. Do not share cached tool results across principals or targets.
+
+Before enabling mixed access, test two subjects with identical scopes and
+disjoint TV grants through the host. Verify denied direct and default calls
+never reach stdio, including after a default change, and that read-only
+subjects cannot invoke either capture. Until these gates are enforced keep
+mixed-access federation disabled.

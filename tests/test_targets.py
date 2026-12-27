@@ -86,3 +86,20 @@ def test_native_capture_independent_of_file_capture(registry):
         assert factory.call_args.args[0].host == "192.0.2.2"
         assert "target_denied" in str(call("execute", target="west", operation="screen.capture"))
         factory.assert_called_once()
+
+
+@pytest.mark.parametrize("key", ["subject", "principal", "scope", "authorization", "host", "state"])
+def test_caller_cannot_assert_authority(registry, key):
+    with patch("gway_webos_tv.targets.load_state") as load:
+        for name in ("read", "capture"):
+            assert "invalid_arguments" in str(call(name, target="east", **{key: "fake"}))
+        load.assert_not_called()
+
+
+def test_default_has_no_implicit_grant(registry):
+    with patch("gway_webos_tv.targets.load_state") as load:
+        assert "target_denied" in str(call("capture"))
+        config = registry / "targets.json"
+        config.write_text(json.dumps({"targets": json.loads(config.read_text())["targets"]}))
+        assert "target_denied" in str(call())
+        load.assert_not_called()
