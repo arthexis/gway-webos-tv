@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import stat
 from pathlib import Path
 
 from .state import TVError, load_state
@@ -14,7 +13,7 @@ TARGET = r"[a-z][a-z0-9-]{0,31}"
 def unique(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("duplicate policy key")
+        raise ValueError("duplicate JSON key")
     return result
 
 

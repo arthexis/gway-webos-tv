@@ -10,7 +10,7 @@ import sys
 import os
 import re
 
-from .targets import TARGET, select_device
+from .targets import TARGET, select_device, unique
 
 from .dispatcher import Operation, dispatch
 from .state import TVError, load_state
@@ -192,7 +192,7 @@ def main():
         if len(raw) > MAX_MESSAGE:
             continue
         try:
-            reply = handle(json.loads(raw))
+            reply = handle(json.loads(raw, object_pairs_hook=unique))
         except (ValueError, TypeError, UnicodeError):
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
         if reply is not None:

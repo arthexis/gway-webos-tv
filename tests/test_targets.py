@@ -103,3 +103,36 @@ def test_default_has_no_implicit_grant(registry):
         config.write_text(json.dumps({"targets": json.loads(config.read_text())["targets"]}))
         assert "target_denied" in str(call())
         load.assert_not_called()
+
+
+def test_one_operator_different_tv_grants(registry):
+    policy = registry / "targets.json"
+    config = json.loads(policy.read_text())
+    config["targets"]["west"]["allow"] = ["apps.launch"]
+    policy.write_text(json.dumps(config))
+    with patch("gway_webos_tv.targets.load_state") as load:
+        assert "target_denied" in str(call(target="west"))
+        for args in ({}, {"target": "east"}):
+            assert "target_denied" in str(call("execute", operation="apps.launch",
+                                               app_id="fixture", **args))
+        load.assert_not_called()
+    tv = AsyncMock()
+    tv.launch.return_value = {"verified": True}
+    with patch("gway_webos_tv.client.TV", return_value=tv) as factory:
+        assert not call("execute", target="west", operation="apps.launch",
+                        app_id="fixture").get("isError")
+        assert factory.call_args.args[0].host == "192.0.2.2"
+        tv.launch.assert_awaited_once()
+
+
+def test_duplicate_target_on_wire_is_rejected(registry, capsys):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    raw = (b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read",'
+           b'"arguments":{"target":"west","target":"east","operation":"status"}}}')
+    with patch.object(mcp.sys, "stdin", SimpleNamespace(buffer=BytesIO(raw))), \
+            patch("gway_webos_tv.targets.load_state") as load:
+        mcp.main()
+        load.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == -32600
