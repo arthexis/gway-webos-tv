@@ -7,6 +7,10 @@ Deployment registration is owned by gway-remote's existing federation machinery.
 import base64
 import json
 import sys
+import os
+import re
+
+from .targets import TARGET, select_device, unique
 
 from .dispatcher import Operation, dispatch
 from .state import TVError, load_state
@@ -76,11 +80,14 @@ def validate(name, arguments):
     return Operation(operation, params)
 
 
-async def execute_operation(operation, *, inline=False):
+async def execute_operation(operation, *, inline=False, target=None):
     """Use saved pairing only; never silently pair or override the TV host."""
     import asyncio
     from .state import default_state_path
-    device = load_state(default_state_path(), required=True)
+    if target is not None or "GWAY_TV_TARGETS" in os.environ:
+        device = select_device(target, "capture" if inline else operation.name)
+    else:
+        device = load_state(default_state_path(), required=True)
     from .client import TV
     from .images import save_image
 
@@ -109,11 +116,15 @@ async def execute_operation(operation, *, inline=False):
 
 
 def call_tool(name, arguments):
+    target = None
+    if type(arguments) is dict and "target" in arguments:
+        arguments = arguments.copy()
+        target = arguments.pop("target")
+        if not isinstance(target, str) or not re.fullmatch(TARGET, target):
+            raise ValueError("invalid_arguments")
     operation = validate(name, arguments)
     import asyncio
-    if name == "capture":
-        return asyncio.run(execute_operation(operation, inline=True))
-    return asyncio.run(execute_operation(operation))
+    return asyncio.run(execute_operation(operation, inline=name == "capture", target=target))
 
 
 def handle(request):
@@ -132,6 +143,12 @@ def handle(request):
     elif method == "tools/list":
         # Gateway classifies by annotations and enforces OAuth before forwarding.
         result = {"tools": [{key: val for key, val in tool.items() if key != "required_scope"} for tool in TOOLS]}
+        if "GWAY_TV_TARGETS" in os.environ:
+            for tool in result["tools"]:
+                schema = tool["inputSchema"]
+                tool["inputSchema"] = dict(schema, properties={
+                    **schema["properties"], "target": {"type": "string", "pattern": f"^{TARGET}$"},
+                })
     elif method == "tools/call":
         params = request.get("params")
         if type(params) is not dict or type(params.get("name")) is not str:
@@ -146,7 +163,7 @@ def handle(request):
         except Exception as exc:
             # Keep the stdio session alive even for unexpected SDK/import failures.
             safe_codes = {
-                "tv_unreachable", "tv_tls_failed", "tv_identity_mismatch",
+                "target_denied", "tv_unreachable", "tv_tls_failed", "tv_identity_mismatch",
                 "tv_pairing_required", "tv_permission_denied", "tv_timeout", "tv_unsupported",
             }
             code = "provider_unavailable"
@@ -158,8 +175,8 @@ def handle(request):
                 code = str(exc)
             # A status check can legitimately report no reachable TV. Do not
             # misrepresent a failed identity or pairing check as powered off.
-            if (params["name"] == "read" and params.get("arguments") == {"operation": "status"}
-                    and code == "tv_unreachable"):
+            if (code == "tv_unreachable" and params["name"] == "read"
+                    and params["arguments"].get("operation") == "status"):
                 data = {"connected": False, "state": "unreachable"}
                 result = {"content": [{"type": "text", "text": json.dumps(data)}]}
             else:
@@ -175,7 +192,7 @@ def main():
         if len(raw) > MAX_MESSAGE:
             continue
         try:
-            reply = handle(json.loads(raw))
+            reply = handle(json.loads(raw, object_pairs_hook=unique))
         except (ValueError, TypeError, UnicodeError):
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
         if reply is not None:
