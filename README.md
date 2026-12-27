@@ -258,19 +258,40 @@ key. `--install` changes the TV; `--launch` also changes the foreground app and 
 
 Build-only runs retain their IPK. During installation, use an explicit
 `--output-dir` to keep a separate copy. `--replace` applies only to published
-outputs. Installation requires a clean Git revision and a version change.
+outputs. Installation requires a clean Git revision. Ordinary installs require a version change.
 An already installed version cannot prove that this build replaced it.
 The pinned TV app list must confirm the intended ID and version after the
 installer succeeds. The digest identifies the local input. The TV does
 not attest the installed bytes.
 
-Under `$XDG_STATE_HOME/gway-webos-tv/installs/<app-id>/` (default state root
+Under `$XDG_STATE_HOME/gway-webos-tv/installs/<tv-pin>/<app-id>/` (default state root
 `~/.local/state`), one private pending IPK and its metadata survive an
 unconfirmed install. Retry the same revision and identical package or review
 the pending files manually if the TV or build has changed. A lock excludes
-concurrent installs of that app. Verified receipts include the revision,
+concurrent installs of that app on that TV. Verified receipts include the revision,
 SHA-256, size, version and timestamp. The tool syncs the receipt before
 removing the pending copy. Keep rollback releases in a separate release store.
+
+For a same-version replacement, explicitly authorize a single app with
+`--install --host TV_ADDRESS --reinstall-sha256 IPK_SHA256 --tv-pin TV_SHA256`.
+Use lowercase hex. Supply `--reinstall-ipk PATH` to reuse the separately
+approved build from this revision. Otherwise the rebuild must match exactly.
+The paired TV comes from the selected local pairing (GWAY_TV_STATE).
+A missing adapter prevents upload. There is no fallback to ordinary install.
+
+The host must provision a trusted root-owned executable at
+`/usr/local/libexec/gway-webos-verified-install`. This repo does not ship it.
+It receives JSON on stdin containing package path, host, device, app_id,
+version, revision, sha256, tv_pin and a fresh attempt nonce. Before installing
+it must verify the package digest, embedded metadata and build provenance,
+and authenticate the developer endpoint against the paired TV identity.
+It must install those exact bytes, wait for completion and independently
+verify installed content against the approved payload on that same device.
+If any check is unsupported or uncertain it must fail. Only after readback,
+return exit zero and a JSON object echoing app_id, version, revision, sha256,
+tv_pin and attempt with result installed_and_read_back. A version lookup
+or successful upload alone is insufficient. The caller rechecks pairing,
+app inventory and local bytes before syncing a receipt and releasing staging.
 
 Exclude job directories, hosted CI build output and disposable tool caches
 from backups. Keep receipts and requested outputs. Never sweep installed uv

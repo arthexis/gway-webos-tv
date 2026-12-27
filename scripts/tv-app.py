@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import hashlib
 import signal
+import secrets
 import importlib.util
 import json
 import os
@@ -247,13 +248,48 @@ def revision():
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
+def paired_pin():
+    from gway_webos_tv.state import TVError, default_state_path, load_state
+
+    try:
+        return load_state(default_state_path()).fingerprint
+    except TVError:
+        raise ValueError("Cannot verify local pairing identity") from None
+
+
+def reinstall(args, pending, record):
+    """Delegate the exact install and readback to the trusted host adapter."""
+    adapter = Path("/usr/local/libexec/gway-webos-verified-install")
+    if adapter.resolve() != adapter or not adapter.is_file():
+        raise ValueError("Verified installation adapter unavailable")
+    info = adapter.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError("Unsafe installation adapter")
+    request = {key: record[key] for key in (
+        "app_id", "version", "revision", "sha256", "tv_pin", "attempt",
+    )}
+    response = subprocess.run(
+        [str(adapter)], input=json.dumps(dict(request, package=str(pending),
+                                             host=args.host, device=args.device)),
+        text=True, capture_output=True, timeout=120, check=True,
+    )
+    try:
+        proof = json.loads(response.stdout)
+    except ValueError:
+        raise ValueError("Invalid installation evidence") from None
+    if proof != dict(request, result="installed_and_read_back"):
+        raise ValueError("Missing exact installation evidence")
+
+
 def install_package(args, package, app_id, version, sha):
     """Keep one unresolved install per app. Never sweep existing outputs."""
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-    directory = state / "gway-webos-tv" / "installs" / app_id
+    if paired_pin() != args.pin:
+        raise ValueError("TV pairing changed")
+    directory = state / "gway-webos-tv" / "installs" / args.pin / app_id
     if not directory.is_absolute() or directory.resolve() != directory:
         raise ValueError("Unsafe installation state path")
-    for parent in (state, directory.parent.parent, directory.parent, directory):
+    for parent in (state, directory.parents[2], directory.parent.parent, directory.parent, directory):
         if not parent.exists():
             parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             sync_directory(parent.parent)
@@ -264,6 +300,8 @@ def install_package(args, package, app_id, version, sha):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pending = directory / package.name
         checksum = digest(package)
+        if args.reinstall_sha256 and checksum != args.reinstall_sha256:
+            raise ValueError("Unauthorized package digest")
         existing = list(directory.glob("*.ipk"))
         if existing and (existing != [pending] or digest(pending) != checksum):
             raise ValueError("Review the unresolved package before installing another build")
@@ -274,22 +312,30 @@ def install_package(args, package, app_id, version, sha):
             previous = json.loads(evidence.read_text())
             if not isinstance(previous, dict) or any(previous.get(key) != value for key, value in {
                 "app_id": app_id, "version": version, "sha256": checksum, "revision": sha,
-                "result": "unconfirmed",
+                "result": "unconfirmed", "tv_pin": args.pin,
             }.items()):
                 raise ValueError("Pending package metadata mismatch")
         if revision() != sha:
             raise ValueError("Checkout changed during packaging")
         before = installed_version(args.host, app_id)
-        if before == version:
-            raise ValueError("Version already present. Cannot verify a same-version replacement")
+        if (before == version) != bool(args.reinstall_sha256):
+            raise ValueError("Same-version replacement requires explicit reinstall authorization")
         if not existing:
             publish(package, pending)
         identity = pending.stat()
         record = dict(app_id=app_id, version=version, revision=sha, sha256=checksum,
-                      package_bytes=identity.st_size, result="unconfirmed")
+                      package_bytes=identity.st_size, result="unconfirmed", tv_pin=args.pin,
+                      attempt=secrets.token_hex(16), verification="version_transition")
         publish(record, evidence, replace=True)
-        command("ares-install", "--device", args.device, pending)
-        if installed_version(args.host, app_id) != version:
+        if digest(pending) != checksum or paired_pin() != args.pin:
+            raise ValueError("Installation inputs changed")
+        if args.reinstall_sha256:
+            reinstall(args, pending, record)
+            record["verification"] = "installed_and_read_back"
+        else:
+            command("ares-install", "--device", args.device, pending)
+        verify_device(args.device, args.host)
+        if installed_version(args.host, app_id) != version or paired_pin() != args.pin:
             raise ValueError("TV did not confirm the requested app version")
         if not os.path.samestat(pending.stat(), identity) or digest(pending) != checksum:
             raise ValueError("Pending package changed")
@@ -323,14 +369,21 @@ def main():
     )
     p.add_argument("--device", default="lab-tv", help="Configured webOS CLI device")
     p.add_argument("--host", help="Current address of the paired TV; required for --install")
+    p.add_argument("--reinstall-sha256", help="Authorize only this exact same-version IPK")
+    p.add_argument("--reinstall-ipk", type=Path, help="Reuse the approved IPK without rebuilding")
+    p.add_argument("--tv-pin", help="Expected paired TV certificate SHA-256 for reinstall")
     args = p.parse_args()
     try:
+        if args.reinstall_ipk and not args.reinstall_sha256:
+            raise ValueError("--reinstall-ipk requires explicit digest authorization")
         if args.launch and not args.install:
             raise ValueError("--launch requires --install")
         if args.check and (args.install or args.launch):
             raise ValueError("--check cannot be combined with --install or --launch")
         if (args.install or args.check) and not args.host:
             raise ValueError("--check and --install require --host for pinned TV verification")
+        if args.check and (args.reinstall_sha256 is not None or args.tv_pin is not None):
+            raise ValueError("Reinstall cannot be combined with --check")
         if args.check:
             verify_device(args.device, args.host)
             return 0
@@ -343,7 +396,15 @@ def main():
             raise ValueError("Duplicate app selection")
         if args.launch and len(selected) != 1:
             raise ValueError("--launch requires exactly one selected app")
+        if args.reinstall_sha256 is not None or args.tv_pin is not None:
+            if (not args.install or len(selected) != 1 or not all(
+                    re.fullmatch("[0-9a-f]{64}", value or "")
+                    for value in (args.reinstall_sha256, args.tv_pin))):
+                raise ValueError("Reinstall requires one app, --install, exact IPK digest and TV pin")
         if args.install:
+            args.pin = paired_pin()
+            if args.tv_pin and args.tv_pin != args.pin:
+                raise ValueError("Unauthorized TV identity")
             verify_device(args.device, args.host)
         sha = revision() if args.install else None
         for app in selected:
@@ -354,17 +415,30 @@ def main():
             app_id, version = meta["id"], meta["version"]
             with tempfile.TemporaryDirectory(prefix="gway-webos-build-") as temporary:
                 root = Path(temporary)
-                staged = root / "app"
-                stage_app(source, staged, manifest, args.config)
-                command("ares-package", "-o", root, staged)
-                package = root / f"{app_id}_{version}_all.ipk"
-                digest(package)
-                if not args.install or args.output_dir is not None:
-                    destination = (args.output_dir or ROOT / "dist/webos-apps") / package.name
-                    publish(package, destination, args.replace)
-                    print(f"Package: {destination}")
-                if args.install:
+                if args.reinstall_ipk:
+                    if args.output_dir or args.replace:
+                        raise ValueError("Cannot publish an existing reinstall input")
+                    package = args.reinstall_ipk
+                    if package.name != f"{app_id}_{version}_all.ipk":
+                        raise ValueError("Unexpected reinstall package name")
+                    if package.resolve().is_relative_to(
+                        Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+                        / "gway-webos-tv" / "installs"
+                    ):
+                        raise ValueError("Use a separately retained package")
                     install_package(args, package, app_id, version, sha)
+                else:
+                    staged = root / "app"
+                    stage_app(source, staged, manifest, args.config)
+                    command("ares-package", "-o", root, staged)
+                    package = root / f"{app_id}_{version}_all.ipk"
+                    digest(package)
+                    if not args.install or args.output_dir is not None:
+                        destination = (args.output_dir or ROOT / "dist/webos-apps") / package.name
+                        publish(package, destination, args.replace)
+                        print(f"Package: {destination}")
+                    if args.install:
+                        install_package(args, package, app_id, version, sha)
             if args.launch:
                 command("ares-launch", "--device", args.device, app_id)
                 deadline = time.monotonic() + 30

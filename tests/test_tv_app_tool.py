@@ -47,12 +47,13 @@ def offline_install(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(tool.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(tool, "verify_device", lambda *args: None)
+    monkeypatch.setattr(tool, "paired_pin", lambda: "b" * 64)
     monkeypatch.setattr(tool, "revision", lambda: "a" * 40)
     monkeypatch.setattr(sys, "argv", [
         "tv-app.py", "--install", "--host", "192.0.2.4", "--config", str(config),
     ])
     meta = json.loads((tool.ROOT / "apps/remote-test/appinfo.json").read_text())
-    directory = tmp_path / "gway-webos-tv/installs" / meta["id"]
+    directory = tmp_path / "gway-webos-tv/installs" / ("b" * 64) / meta["id"]
     calls = []
 
     def command(name, *args):
@@ -173,3 +174,71 @@ def test_untracked_package_is_never_claimed(offline_install):
     package.write_bytes(b"fixture")
     assert tool.main() == 1
     assert package.read_bytes() == b"fixture" and not calls
+
+
+@pytest.mark.parametrize("mode", ["ok", "wrong_tv", "wrong_ipk", "upload", "replay", "changed_pin"])
+def test_authorized_reinstall(offline_install, monkeypatch, mode):
+    import hashlib
+    import sys
+    from types import SimpleNamespace
+
+    directory, calls, outcome, meta = offline_install
+    outcome[0] = "already"
+    checksum = hashlib.sha256(b"fixture").hexdigest()
+    monkeypatch.setattr(sys, "argv", sys.argv + [
+        "--tv-pin", ("c" if mode == "wrong_tv" else "b") * 64,
+        "--reinstall-sha256", "0"*64 if mode == "wrong_ipk" else checksum,
+    ])
+    source = directory.parents[3]
+    package = source / f"{meta['id']}_{meta['version']}_all.ipk"
+    package.write_bytes(b"fixture")
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--reinstall-ipk", str(package)])
+    adapter = Path("/usr/local/libexec/gway-webos-verified-install")
+    original = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self == adapter:
+            return SimpleNamespace(st_uid=0, st_mode=0o100755)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    attempts = []
+
+    def run(command, **kwargs):
+        assert command == [str(adapter)]
+        request = json.loads(kwargs["input"])
+        assert Path(request.pop("package")).read_bytes() == b"fixture"
+        assert request.pop("host") == "192.0.2.4"
+        request.pop("device")
+        attempts.append(request["attempt"])
+        if mode == "changed_pin":
+            monkeypatch.setattr(tool, "paired_pin", lambda: "c"*64)
+        if mode == "replay":
+            request["attempt"] = "old"
+        request["result"] = "uploaded" if mode == "upload" else "installed_and_read_back"
+        return SimpleNamespace(stdout=json.dumps(request))
+
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    assert tool.main() == (0 if mode == "ok" else 1)
+    assert not calls and package.read_bytes() == b"fixture"
+    if mode in ("wrong_tv", "wrong_ipk"):
+        assert not attempts
+    elif mode == "ok":
+        receipt, = directory.glob("receipt-*")
+        data = json.loads(receipt.read_text())
+        assert data["attempt"] == attempts[0] and data["tv_pin"] == "b"*64
+        assert data["sha256"] == checksum and data["verification"] == "installed_and_read_back"
+        assert not list(directory.glob("*.ipk"))
+    else:
+        assert list(directory.glob("*.ipk")) and not list(directory.glob("receipt-*"))
+
+
+def test_other_tv_lock_does_not_block_install(offline_install, monkeypatch):
+    directory, calls, _, meta = offline_install
+    directory.mkdir(parents=True, mode=0o700)
+    with (directory / "lock").open("wb") as lock:
+        tool.fcntl.flock(lock, tool.fcntl.LOCK_EX)
+        monkeypatch.setattr(tool, "paired_pin", lambda: "c"*64)
+        assert tool.main() == 0
+    assert calls[0].parent == directory.parent.parent / ("c"*64) / meta["id"]
+    assert not list(directory.glob("receipt-*"))
