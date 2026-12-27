@@ -289,7 +289,19 @@ It must install those exact bytes, wait for completion and independently
 verify installed content against the approved payload on that same device.
 If any check is unsupported or uncertain it must fail. Only after readback,
 return exit zero and a JSON object echoing app_id, version, revision, sha256,
-tv_pin and attempt with result installed_and_read_back. A version lookup
+tv_pin and attempt with result installed_and_read_back plus readback_sha256
+computed from the installed app. The tool compares that digest against an
+independent release approval at `/etc/gway-webos/releases/<IPK_SHA256>.json`.
+This root-owned JSON object contains only app_id, version, revision, sha256
+and payload_sha256. Both files and their parent directories must be root-owned
+and protected against group and other writes. The release authority and
+adapter must hash the same canonical inventory of all installed app files.
+Sort regular files by their relative UTF-8 POSIX path bytes and hash the
+concatenation of each path, a zero byte and the raw 32-byte SHA-256 of
+that file. Reject links, duplicate paths and unreadable trees. Keep approval
+generation independent of installation. Use `python scripts/webos-payload.py ROOT`
+on each immutable snapshot separately. The utility does not fetch TV data.
+A version lookup
 or successful upload alone is insufficient. The caller rechecks pairing,
 app inventory and local bytes before syncing a receipt and releasing staging.
 

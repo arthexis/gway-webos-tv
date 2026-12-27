@@ -257,14 +257,47 @@ def paired_pin():
         raise ValueError("Cannot verify local pairing identity") from None
 
 
+def trusted_file(path):
+    if path.resolve() != path or not path.is_file():
+        raise ValueError("Verified installation dependency unavailable")
+    for item in (path, *path.parents):
+        info = item.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("Unsafe verified installation dependency")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Ambiguous installation evidence")
+    return fields
+
+
+RELEASES = Path("/etc/gway-webos/releases")
+
+
+def approved_payload(record):
+    """Read the release authority's reference independently of the installer."""
+    approval = RELEASES / (record["sha256"] + ".json")
+    trusted_file(approval)
+    if approval.stat().st_size > 4096:
+        raise ValueError("Oversized package approval")
+    data = json.loads(approval.read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid package approval")
+    expected = data.pop("payload_sha256", None)
+    if (data != {key: record[key] for key in ("app_id", "version", "revision", "sha256")}
+            or not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected)
+            or expected == record["sha256"]):
+        raise ValueError("Missing independent payload approval")
+    return expected
+
+
 def reinstall(args, pending, record):
     """Delegate the exact install and readback to the trusted host adapter."""
     adapter = Path("/usr/local/libexec/gway-webos-verified-install")
-    if adapter.resolve() != adapter or not adapter.is_file():
-        raise ValueError("Verified installation adapter unavailable")
-    info = adapter.stat()
-    if info.st_uid != 0 or info.st_mode & 0o022:
-        raise ValueError("Unsafe installation adapter")
+    trusted_file(adapter)
+    expected = approved_payload(record)
     request = {key: record[key] for key in (
         "app_id", "version", "revision", "sha256", "tv_pin", "attempt",
     )}
@@ -274,11 +307,12 @@ def reinstall(args, pending, record):
         text=True, capture_output=True, timeout=120, check=True,
     )
     try:
-        proof = json.loads(response.stdout)
+        proof = json.loads(response.stdout, object_pairs_hook=unique_fields)
     except ValueError:
         raise ValueError("Invalid installation evidence") from None
-    if proof != dict(request, result="installed_and_read_back"):
+    if proof != dict(request, result="installed_and_read_back", readback_sha256=expected):
         raise ValueError("Missing exact installation evidence")
+    record.update(payload_sha256=expected, readback_sha256=proof["readback_sha256"])
 
 
 def install_package(args, package, app_id, version, sha):

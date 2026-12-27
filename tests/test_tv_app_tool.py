@@ -176,7 +176,7 @@ def test_untracked_package_is_never_claimed(offline_install):
     assert package.read_bytes() == b"fixture" and not calls
 
 
-@pytest.mark.parametrize("mode", ["ok", "wrong_tv", "wrong_ipk", "upload", "replay", "changed_pin"])
+@pytest.mark.parametrize("mode", ["ok", "wrong_tv", "wrong_ipk", "upload", "replay", "changed_pin", "echo", "mismatch", "wrong_release", "duplicate"])
 def test_authorized_reinstall(offline_install, monkeypatch, mode):
     import hashlib
     import sys
@@ -194,14 +194,18 @@ def test_authorized_reinstall(offline_install, monkeypatch, mode):
     package.write_bytes(b"fixture")
     monkeypatch.setattr(sys, "argv", sys.argv + ["--reinstall-ipk", str(package)])
     adapter = Path("/usr/local/libexec/gway-webos-verified-install")
-    original = Path.stat
+    payload = hashlib.sha256(b"approved file inventory").hexdigest()
+    approval = source / (checksum + ".json")
+    approval.write_text(json.dumps(dict(
+        app_id=meta["id"], version=meta["version"], sha256=checksum,
+        revision=("c" if mode == "wrong_release" else "a")*40, payload_sha256=payload,
+    )))
+    monkeypatch.setattr(tool, "RELEASES", source)
 
-    def stat(self, *args, **kwargs):
-        if self == adapter:
-            return SimpleNamespace(st_uid=0, st_mode=0o100755)
-        return original(self, *args, **kwargs)
+    def trusted(path):
+        assert path in (adapter, approval)
 
-    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(tool, "trusted_file", trusted)
     attempts = []
 
     def run(command, **kwargs):
@@ -216,16 +220,23 @@ def test_authorized_reinstall(offline_install, monkeypatch, mode):
         if mode == "replay":
             request["attempt"] = "old"
         request["result"] = "uploaded" if mode == "upload" else "installed_and_read_back"
-        return SimpleNamespace(stdout=json.dumps(request))
+        assert "payload_sha256" not in request
+        if mode != "echo":
+            request["readback_sha256"] = "0"*64 if mode == "mismatch" else payload
+        output = json.dumps(request)
+        if mode == "duplicate":
+            output = '{"result":"failed",' + output[1:]
+        return SimpleNamespace(stdout=output)
 
     monkeypatch.setattr(tool.subprocess, "run", run)
     assert tool.main() == (0 if mode == "ok" else 1)
     assert not calls and package.read_bytes() == b"fixture"
-    if mode in ("wrong_tv", "wrong_ipk"):
+    if mode in ("wrong_tv", "wrong_ipk", "wrong_release"):
         assert not attempts
     elif mode == "ok":
         receipt, = directory.glob("receipt-*")
         data = json.loads(receipt.read_text())
+        assert data["readback_sha256"] == data["payload_sha256"] == payload
         assert data["attempt"] == attempts[0] and data["tv_pin"] == "b"*64
         assert data["sha256"] == checksum and data["verification"] == "installed_and_read_back"
         assert not list(directory.glob("*.ipk"))
@@ -242,3 +253,22 @@ def test_other_tv_lock_does_not_block_install(offline_install, monkeypatch):
         assert tool.main() == 0
     assert calls[0].parent == directory.parent.parent / ("c"*64) / meta["id"]
     assert not list(directory.glob("receipt-*"))
+
+
+def test_payload_readback_inventory(tmp_path):
+    import hashlib
+    import runpy
+
+    inventory = runpy.run_path(str(tool.ROOT / "scripts/webos-payload.py"))["inventory"]
+    (tmp_path / "assets").mkdir()
+    asset = tmp_path / "assets/file"
+    asset.write_bytes(b"v1")
+    (tmp_path / "appinfo.json").write_bytes(b"{}")
+    expected = hashlib.sha256(b"appinfo.json\0" + hashlib.sha256(b"{}").digest()
+                              + b"assets/file\0" + hashlib.sha256(b"v1").digest()).hexdigest()
+    assert inventory(tmp_path) == expected
+    asset.write_bytes(b"v2")
+    assert inventory(tmp_path) != expected
+    (tmp_path / "alias").symlink_to(asset)
+    with pytest.raises(ValueError):
+        inventory(tmp_path)
